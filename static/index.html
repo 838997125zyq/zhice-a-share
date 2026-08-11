@@ -669,6 +669,25 @@ body::after {
 .drationale .label { font-size: 0.62rem; color: var(--text-mute); text-transform: uppercase; letter-spacing: 0.12em; margin-bottom: 10px; font-weight: 600; }
 .drationale .text { font-size: 0.84rem; color: var(--text-dim); line-height: 1.85; }
 
+/* ═══ Export Button ═══ */
+.export-area {
+  padding: 18px 26px; border-top: 1px solid var(--border);
+  display: flex; justify-content: center;
+}
+.export-btn {
+  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-dim) 100%);
+  color: var(--bg); font-size: 0.92rem; font-weight: 700;
+  padding: 12px 36px; border-radius: var(--radius-sm);
+  letter-spacing: 0.02em;
+  transition: all 0.25s var(--ease);
+  box-shadow: 0 4px 16px -4px var(--accent-glow);
+}
+.export-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px -6px var(--accent-glow);
+}
+.export-btn:active { transform: translateY(0); }
+
 /* ═══ Empty / Error State ═══ */
 .empty-state {
   text-align: center; padding: 90px 20px 80px; color: var(--text-mute);
@@ -908,6 +927,9 @@ body::after {
       <div class="decision-signal" id="decisionSignal">-</div>
     </div>
     <div class="decision-body" id="decisionBody"></div>
+    <div class="export-area" id="exportArea" style="display:none;">
+      <button class="export-btn" id="exportBtn" onclick="exportReport()">导出分析报告 (ZIP)</button>
+    </div>
   </div>
 </div>
 
@@ -1263,6 +1285,7 @@ function startAnalysis(ticker, date) {
   analyzeBtn.disabled = true;
   analyzeBtn.textContent = '分析中…';
   cardStates = {};
+  $('exportArea').style.display = 'none';
 
   const overrides = buildModelOverrides();
   let url = `/api/analyze?ticker=${encodeURIComponent(ticker)}&date=${encodeURIComponent(date)}`;
@@ -1778,6 +1801,9 @@ function handleDone(data) {
   analyzeBtn.disabled = false;
   analyzeBtn.textContent = '开始分析';
   if (eventSource) { eventSource.close(); eventSource = null; }
+
+  // 显示导出按钮
+  $('exportArea').style.display = 'flex';
 }
 
 function showError(msg, tb) {
@@ -1795,6 +1821,40 @@ function escapeHtml(text) {
   const div = document.createElement('div');
   div.textContent = text;
   return div.innerHTML;
+}
+
+// ═══ Export ═══
+async function exportReport() {
+  if (!selectedStock) return;
+  const btn = $('exportBtn');
+  btn.textContent = '生成中…';
+  btn.disabled = true;
+
+  try {
+    const ticker = selectedStock.code;
+    const date = dateInput.value;
+    const resp = await fetch(`/api/export?ticker=${encodeURIComponent(ticker)}&date=${encodeURIComponent(date)}`);
+
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${resp.status}`);
+    }
+
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${ticker}_${date}_分析报告.zip`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    btn.textContent = '导出分析报告 (ZIP)';
+  } catch (e) {
+    btn.textContent = '导出失败，点击重试';
+    alert('导出失败: ' + e.message);
+  }
+  btn.disabled = false;
 }
 
 // ═══ Init ═══

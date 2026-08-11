@@ -11,6 +11,8 @@ FastAPI 后端：股票搜索 + SSE 实时流 + 静态文件服务
 import os
 import sys
 import json
+import io
+import zipfile
 import asyncio
 import queue
 import traceback
@@ -107,7 +109,7 @@ if env_path.exists():
 import akshare_adapter  # noqa: F401
 
 from fastapi import FastAPI, Request, Body
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -722,6 +724,153 @@ async def api_analyze(ticker: str, date: str = "", model_overrides: str = ""):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+# ── 导出 API ────────────────────────────────────────────────
+RESULTS_DIR = Path(__file__).parent / "results"
+
+# 模块导出映射: phase_id → (目录名, 文件名, state_key)
+EXPORT_MODULES = [
+    ("market_analyst",     "01_市场分析",   "市场分析师.md",      "market_report"),
+    ("social_analyst",     "02_情绪分析",   "情绪分析师.md",      "sentiment_report"),
+    ("news_analyst",       "03_新闻分析",   "新闻分析师.md",      "news_report"),
+    ("fundamentals_analyst","04_基本面分析", "基本面分析师.md",    "fundamentals_report"),
+    ("summariser",         "05_情景总结",   "情景总结.md",        "situation_summary"),
+    ("trader",             "07_交易计划",   "交易计划.md",        "trader_investment_decision"),
+]
+
+def _build_export_zip(ticker: str, date: str, states: dict) -> io.BytesIO:
+    """根据 full_states_log 数据构建导出 ZIP"""
+    buf = io.BytesIO()
+    prefix = f"{ticker}_{date}"
+
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        # ── 最终决策总结 ──
+        rec = states.get("final_trade_recommendation", {})
+        decision = states.get("final_trade_decision", "")
+        signal_cn = {"buy": "买入", "sell": "卖出", "hold": "持有", "wait": "观望"}.get(
+            rec.get("signal", ""), rec.get("signal", "-"))
+        summary = f"""# {ticker} 最终交易决策总结
+
+**分析日期**: {date}
+**股票代码**: {ticker}
+**公司名称**: {states.get("company_of_interest", ticker)}
+
+## 决策结论
+
+| 指标 | 值 |
+|------|-----|
+| 交易信号 | **{signal_cn}** |
+| 置信度 | {rec.get('confidence', '-')} |
+| 建议仓位 | {rec.get('size_fraction', '-')} |
+| 参考入场价 | {rec.get('entry_reference_price', '-')} |
+| 目标价 | {rec.get('target_price', '-')} |
+| 止损价 | {rec.get('stop_loss', '-')} |
+| 持有周期 | {rec.get('time_horizon_days', '-')} 天 |
+
+## 决策依据
+
+{rec.get('rationale', decision if isinstance(decision, str) else '')}
+"""
+        zf.writestr(f"{prefix}/00_最终决策总结/决策总结.md", summary)
+
+        # ── 各模块分析报告 ──
+        for phase_id, dir_name, file_name, state_key in EXPORT_MODULES:
+            content = states.get(state_key, "")
+            if content and isinstance(content, str) and content.strip():
+                # 内容不以 # 开头时自动加标题
+                if not content.lstrip().startswith("#"):
+                    content = f"# {file_name.replace('.md', '')}\n\n{content}"
+                zf.writestr(f"{prefix}/{dir_name}/{file_name}", content)
+
+        # ── 情景总结（补充 trader_plan 如果存在） ──
+        plan = states.get("investment_plan", "")
+        if plan and isinstance(plan, str) and plan.strip():
+            if not plan.lstrip().startswith("#"):
+                plan = f"# 投资计划\n\n{plan}"
+            zf.writestr(f"{prefix}/07_交易计划/投资计划详情.md", plan)
+
+        # ── 牛熊辩论 ──
+        debate = states.get("investment_debate_state", {})
+        if isinstance(debate, dict):
+            for key, label, fname in [
+                ("bull_history", "多方观点", "多方观点.md"),
+                ("bear_history", "空方观点", "空方观点.md"),
+                ("judge_decision", "裁判裁决", "裁判裁决.md"),
+            ]:
+                content = debate.get(key, "")
+                if content and isinstance(content, str) and content.strip():
+                    if not content.lstrip().startswith("#"):
+                        content = f"# {label}\n\n{content}"
+                    zf.writestr(f"{prefix}/06_牛熊辩论/{fname}", content)
+
+        # ── 风险评估 ──
+        risk = states.get("risk_debate_state", {})
+        if isinstance(risk, dict):
+            for key, label, fname in [
+                ("aggressive_history", "激进分析师", "激进分析师.md"),
+                ("conservative_history", "保守分析师", "保守分析师.md"),
+                ("neutral_history", "中立分析师", "中立分析师.md"),
+                ("judge_decision", "风险裁判", "风险裁判.md"),
+            ]:
+                content = risk.get(key, "")
+                if content and isinstance(content, str) and content.strip():
+                    if not content.lstrip().startswith("#"):
+                        content = f"# {label}\n\n{content}"
+                    zf.writestr(f"{prefix}/08_风险评估/{fname}", content)
+
+        # ── 交易员计划（fallback） ──
+        trader = states.get("trader_investment_decision", "")
+        if trader and isinstance(trader, str) and trader.strip():
+            if not trader.lstrip().startswith("#"):
+                trader = f"# 交易员决策\n\n{trader}"
+            zf.writestr(f"{prefix}/07_交易计划/交易员决策.md", trader)
+
+    buf.seek(0)
+    return buf
+
+
+@app.get("/api/export")
+async def api_export(ticker: str, date: str = ""):
+    """导出分析报告为 ZIP 包"""
+    if not date:
+        date = datetime.now().strftime("%Y-%m-%d")
+
+    ticker_dir = RESULTS_DIR / ticker
+    if not ticker_dir.exists():
+        return JSONResponse({"ok": False, "error": f"未找到 {ticker} 的分析记录"}, status_code=404)
+
+    # 查找最新的 full_states_log 文件
+    log_files = sorted(ticker_dir.glob(f"full_states_log_{ticker}_*.json"), reverse=True)
+    if not log_files:
+        return JSONResponse({"ok": False, "error": f"未找到 {ticker} 的分析状态日志"}, status_code=404)
+
+    try:
+        data = json.loads(log_files[0].read_text(encoding="utf-8"))
+        runs = data.get("runs", {})
+
+        # 匹配指定日期，或取最新
+        target_date = date
+        if target_date not in runs:
+            available = sorted(runs.keys(), reverse=True)
+            if not available:
+                return JSONResponse({"ok": False, "error": "分析记录中没有可用数据"}, status_code=404)
+            target_date = available[0]
+
+        states = runs[target_date]
+        zip_buf = _build_export_zip(ticker, target_date, states)
+
+        safe_filename = f"{ticker}_{target_date}.zip"
+        encoded_filename = urllib.parse.quote(f"{ticker}_{target_date}_分析报告.zip")
+        return Response(
+            content=zip_buf.getvalue(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{safe_filename}\"; filename*=UTF-8''{encoded_filename}",
+            },
+        )
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"导出失败: {str(e)}"}, status_code=500)
 
 
 # ── 入口 ────────────────────────────────────────────────────
